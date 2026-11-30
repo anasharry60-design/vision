@@ -35,6 +35,7 @@ if ($error === '' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         $_SESSION['user_id'] = (int) $user['id'];
         $_SESSION['user_name'] = $user['name'];
         $_SESSION['user_email'] = $user['email'];
+        $_SESSION['welcome_name'] = $user['name'];
         $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
         $_SESSION['flash'] = array('type' => 'success', 'message' => 'Login successful.');
         header('Location: index.php');

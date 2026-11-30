@@ -6,6 +6,16 @@ if (!$isAuthenticated) {
     header('Location: login.php');
     exit;
 }
+$loggedInName = isset($_SESSION['user_name']) ? trim((string) $_SESSION['user_name']) : '';
+$welcomeName = isset($_SESSION['welcome_name']) ? trim((string) $_SESSION['welcome_name']) : '';
+unset($_SESSION['welcome_name']);
+if ($loggedInName === '') {
+    $adminStatement = $conn->prepare('SELECT name FROM users WHERE id = ?');
+    $adminStatement->bind_param('i', $_SESSION['user_id']);
+    $adminStatement->execute();
+    $admin = $adminStatement->get_result()->fetch_assoc();
+    $loggedInName = $admin ? (string) $admin['name'] : 'Admin';
+}
 
 function validDate($value, $format)
 {
@@ -231,6 +241,69 @@ if ($ready && $_SERVER['REQUEST_METHOD'] === 'POST' && $isAuthenticated) {
                 $updatePayment->execute();
             }
             $message = 'Payment undone.';
+        } elseif ($action === 'edit_fee_payment') {
+            $transactionId = isset($_POST['transaction_id']) ? (int) $_POST['transaction_id'] : 0;
+            $paymentAmountValue = isset($_POST['payment_amount']) ? $_POST['payment_amount'] : '';
+            $paidOn = isset($_POST['paid_on']) ? $_POST['paid_on'] : '';
+            $note = trim(isset($_POST['note']) ? $_POST['note'] : '');
+            $paymentAmount = is_numeric($paymentAmountValue) ? (float) $paymentAmountValue : -1;
+
+            if ($transactionId < 1) {
+                throw new RuntimeException('Payment transaction not found.');
+            }
+            if ($paymentAmount <= 0 || !validDate($paidOn, 'Y-m-d')) {
+                throw new RuntimeException('Enter a valid payment amount and date.');
+            }
+
+            $transactionStatement = $conn->prepare(
+                'SELECT t.id, t.payment_id, t.student_id, s.monthly_fee
+                 FROM fee_payment_transactions t
+                 JOIN students s ON s.id = t.student_id
+                 WHERE t.id = ?'
+            );
+            $transactionStatement->bind_param('i', $transactionId);
+            $transactionStatement->execute();
+            $transaction = $transactionStatement->get_result()->fetch_assoc();
+            if (!$transaction) {
+                throw new RuntimeException('Payment transaction not found.');
+            }
+
+            $paymentId = (int) $transaction['payment_id'];
+            $monthlyFee = (float) $transaction['monthly_fee'];
+            $sumStatement = $conn->prepare(
+                'SELECT COALESCE(SUM(amount), 0) AS total
+                 FROM fee_payment_transactions
+                 WHERE payment_id = ? AND id <> ?'
+            );
+            $sumStatement->bind_param('ii', $paymentId, $transactionId);
+            $sumStatement->execute();
+            $otherPayments = (float) $sumStatement->get_result()->fetch_assoc()['total'];
+            if ($otherPayments + $paymentAmount > $monthlyFee + 0.01) {
+                throw new RuntimeException('Edited payment exceeds the monthly fee.');
+            }
+
+            $conn->begin_transaction();
+            $updateTransaction = $conn->prepare(
+                'UPDATE fee_payment_transactions SET amount = ?, paid_on = ?, note = ? WHERE id = ?'
+            );
+            $updateTransaction->bind_param('dssi', $paymentAmount, $paidOn, $note, $transactionId);
+            $updateTransaction->execute();
+
+            $sumStatement = $conn->prepare(
+                'SELECT COALESCE(SUM(amount), 0) AS total FROM fee_payment_transactions WHERE payment_id = ?'
+            );
+            $sumStatement->bind_param('i', $paymentId);
+            $sumStatement->execute();
+            $ledgerAmount = (float) $sumStatement->get_result()->fetch_assoc()['total'];
+            $updatePayment = $conn->prepare(
+                'UPDATE fee_payments
+                 SET amount = ?, paid_on = (SELECT MAX(paid_on) FROM fee_payment_transactions WHERE payment_id = ?)
+                 WHERE id = ?'
+            );
+            $updatePayment->bind_param('dii', $ledgerAmount, $paymentId, $paymentId);
+            $updatePayment->execute();
+            $conn->commit();
+            $message = 'Payment updated successfully.';
         } elseif ($action === 'save_fee_settings') {
             $dueDay = isset($_POST['due_day']) ? (int) $_POST['due_day'] : 0;
             $lateFeeValue = isset($_POST['late_fee_per_day']) ? $_POST['late_fee_per_day'] : '';
@@ -288,6 +361,7 @@ $flash = isset($_SESSION['flash']) ? $_SESSION['flash'] : null;
 unset($_SESSION['flash']);
 $classes = array();
 $unpaidStudents = array();
+$paidStudents = array();
 $classFeeReports = array();
 $selectedClassName = 'All classes';
 $paidTotal = 0;
@@ -310,9 +384,11 @@ if ($ready && $isAuthenticated) {
             break;
         }
     }
-    if (!$classExists) {
-        $selectedClassId = count($classes) ? (int) $classes[0]['id'] : 0;
-        $selectedClassName = count($classes) ? $classes[0]['name'] : 'All classes';
+    if ($selectedClassId === 0) {
+        $selectedClassName = 'All classes';
+    } elseif (!$classExists) {
+        $selectedClassId = 0;
+        $selectedClassName = 'All classes';
     }
 
     $feeSettings = $conn->query('SELECT due_day, late_fee_per_day FROM fee_settings WHERE id = 1')->fetch_assoc();
@@ -351,6 +427,28 @@ if ($ready && $isAuthenticated) {
         $unpaidTotal += $balance + $lateFee;
     }
 
+    $paidSql = "SELECT s.id, s.name, s.roll_number, s.monthly_fee,
+                       COALESCE(f.amount, 0) AS paid_amount, c.name AS class_name
+                FROM students s
+                JOIN classes c ON c.id = s.class_id
+                LEFT JOIN fee_payments f ON f.student_id = s.id AND f.fee_month = ?
+                WHERE COALESCE(f.amount, 0) >= s.monthly_fee";
+    if ($selectedClassId > 0) {
+        $paidSql .= ' AND s.class_id = ?';
+    }
+    $paidSql .= ' ORDER BY c.name, s.name';
+    $paidStatement = $conn->prepare($paidSql);
+    if ($selectedClassId > 0) {
+        $paidStatement->bind_param('si', $selectedMonth, $selectedClassId);
+    } else {
+        $paidStatement->bind_param('s', $selectedMonth);
+    }
+    $paidStatement->execute();
+    $paidResult = $paidStatement->get_result();
+    while ($paidRow = $paidResult->fetch_assoc()) {
+        $paidStudents[] = $paidRow;
+    }
+
     $paidSql = 'SELECT COALESCE(SUM(f.amount), 0) AS total FROM fee_payments f';
     if ($selectedClassId > 0) {
         $paidSql .= ' INNER JOIN students s ON s.id = f.student_id WHERE f.fee_month = ? AND s.class_id = ?';
@@ -366,6 +464,9 @@ if ($ready && $isAuthenticated) {
 
     foreach ($classes as $classRow) {
         $classId = (int) $classRow['id'];
+        if ($selectedClassId > 0 && $classId !== $selectedClassId) {
+            continue;
+        }
         $classFeeReports[$classId] = array(
             'name' => $classRow['name'],
             'total' => 0,
@@ -388,6 +489,9 @@ if ($ready && $isAuthenticated) {
     $feeReportResult = $feeReportStatement->get_result();
     while ($feeReportRow = $feeReportResult->fetch_assoc()) {
         $classId = (int) $feeReportRow['class_id'];
+        if (!isset($classFeeReports[$classId])) {
+            continue;
+        }
         if ($feeReportRow['student_id'] === null) {
             continue;
         }
@@ -508,8 +612,16 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
             --bg: #f4f7fb;
             --card-shadow: 0 8px 24px rgba(31, 45, 61, .07);
         }
+        html { scroll-behavior: smooth; scroll-padding-top: 76px; }
         * { box-sizing: border-box; }
-        body { margin: 0; color: var(--ink); background: var(--bg); font: 15px/1.55 "Segoe UI", Arial, sans-serif; }
+        body {
+            margin: 0;
+            color: var(--ink);
+            background:
+                linear-gradient(rgba(244, 247, 251, .42), rgba(244, 247, 251, .5)),
+                url("school-background.jpg") center / cover fixed;
+            font: 15px/1.55 "Segoe UI", Arial, sans-serif;
+        }
         header {
             padding: 22px max(22px, calc((100% - 1180px) / 2));
             color: white;
@@ -522,11 +634,30 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
         .toolbar, .panel, .stat {
             border: 1px solid var(--line);
             border-radius: 14px;
-            background: white;
+            background: rgba(255, 255, 255, .9);
             box-shadow: var(--card-shadow);
         }
         .toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; padding: 16px; margin-bottom: 18px; }
         .toolbar label { min-width: 170px; flex: 1; }
+        .quick-nav {
+            display: flex;
+            gap: 8px;
+            margin: 0 0 18px;
+            overflow-x: auto;
+            padding: 6px;
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            background: rgba(255, 255, 255, .9);
+        }
+        .quick-nav a {
+            flex: 0 0 auto;
+            padding: 9px 13px;
+            border-radius: 8px;
+            color: #475569;
+            text-decoration: none;
+            font-weight: 700;
+        }
+        .quick-nav a:hover { color: var(--blue); background: #eef2ff; }
         label { display: block; color: #4a5568; font-size: 13px; font-weight: 700; }
         input, select {
             width: 100%;
@@ -540,6 +671,10 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
             transition: border-color .15s, box-shadow .15s;
         }
         input:focus, select:focus { outline: none; border-color: #818cf8; box-shadow: 0 0 0 3px rgba(99, 102, 241, .12); }
+        a:focus-visible, button:focus-visible, summary:focus-visible {
+            outline: 3px solid #a5b4fc;
+            outline-offset: 3px;
+        }
         button {
             min-height: 42px;
             padding: 10px 15px;
@@ -574,7 +709,13 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
         .panel h3 { margin: 20px 0 10px; font-size: 16px; }
         .subtext, .muted { color: var(--muted); font-size: 13px; }
         .subtext { margin-top: 0; }
-        .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
+        .table-wrap {
+            overflow-x: auto;
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            -webkit-overflow-scrolling: touch;
+            scrollbar-color: #a5b4fc #f1f5f9;
+        }
         table { width: 100%; border-collapse: collapse; }
         th, td { padding: 11px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
         th { color: #64748b; background: #f8fafc; font-size: 11px; letter-spacing: .35px; text-transform: uppercase; }
@@ -605,32 +746,78 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
         .header-row > form { position: absolute; right: 0; }
         .header-row h2 { flex: 1; }
         .header-row form { margin: 0; }
+        .admin-name {
+            display: inline-block;
+            margin-right: 10px;
+            color: #e8efff;
+            font-weight: 700;
+        }
+        .edit-payment-form {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(110px, 1fr));
+            gap: 8px;
+            min-width: 260px;
+            margin: 8px 0;
+            padding: 10px;
+            border: 1px solid var(--line);
+            border-radius: 9px;
+            background: #f8fafc;
+        }
+        .edit-payment-form label { font-size: 12px; }
+        .edit-payment-form input { margin-top: 4px; padding: 7px 8px; }
+        .edit-payment-form label:nth-of-type(3) { grid-column: 1 / -1; }
+        details.edit-payment { grid-column: 1 / -1; }
+        details.edit-payment summary { cursor: pointer; color: var(--blue); font-weight: 700; }
+        .quick-nav { position: sticky; top: 8px; z-index: 20; }
+        #fee-overview, #payment-history, #fee-payment, #manage { scroll-margin-top: 76px; }
         .empty { padding: 22px; border: 1px dashed #cbd5e1; border-radius: 10px; text-align: center; color: var(--muted); background: #f8fafc; }
         .pill { display: inline-block; margin: 2px; padding: 4px 8px; border-radius: 999px; background: #eef2ff; color: #4338ca; font-size: 12px; }
         .compact-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; min-width: 210px; }
         .compact-form .wide { grid-column: 1 / -1; }
         .danger { background: #dc2626; }
         .danger:hover { background: #b91c1c; }
+        @media (max-width: 900px) {
+            .grid { grid-template-columns: 1fr; }
+        }
         @media (max-width: 760px) {
+            body { background-attachment: scroll; }
             header { padding: 18px 16px; }
             main { margin-top: 16px; padding: 0 12px 30px; }
-            .toolbar label { flex: 1 1 140px; min-width: 140px; }
+            .header-row { justify-content: space-between; text-align: left; }
+            .header-row > div { width: auto; flex: 1; }
+            .header-row > form { position: static; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+            .toolbar label { flex: 1 1 140px; min-width: 0; }
             .stats { grid-template-columns: repeat(2, 1fr); }
-            .grid { grid-template-columns: 1fr; }
             .panel { padding: 15px; }
+            .table-wrap { border-radius: 8px; }
+            .table-wrap table { min-width: 600px; }
+            .quick-nav { top: 0; margin-right: -12px; margin-left: -12px; border-radius: 0; }
+            .quick-nav a { min-height: 44px; display: inline-flex; align-items: center; }
+            .edit-payment-form { min-width: 0; grid-template-columns: 1fr; }
+            .edit-payment-form label:nth-of-type(3) { grid-column: auto; }
         }
         @media (max-width: 460px) {
+            html { scroll-padding-top: 60px; }
             .stats, .form-grid { grid-template-columns: 1fr; }
             .form-grid .wide { grid-column: auto; }
-            .header-row { align-items: flex-start; }
-            .header-row > form { position: static; }
+            header { padding: 16px 12px; }
+            header h1 { font-size: 21px; }
+            .header-row { align-items: center; gap: 10px; }
+            .header-row > form { flex-direction: column; align-items: flex-end; }
+            .admin-name { margin-right: 0; font-size: 12px; text-align: right; }
             .header-row h2 { font-size: 16px; }
-            .stat { min-height: 100px; padding: 15px; }
+            .stat { min-height: 88px; padding: 14px; }
             .stat strong { font-size: 21px; }
             .toolbar { align-items: stretch; }
-            .toolbar label, .toolbar button { flex-basis: 100%; }
+            .toolbar label, .toolbar button { width: 100%; flex: 1 1 100%; }
+            .quick-nav { gap: 4px; }
+            .quick-nav a { padding: 8px 10px; font-size: 13px; }
             .compact-form { grid-template-columns: 1fr; min-width: 170px; }
             .compact-form .wide { grid-column: auto; }
+            input, select { min-height: 44px; font-size: 16px; }
+            button, .whatsapp-link { min-height: 44px; }
+            .panel h2 { font-size: 17px; }
+            .empty { padding: 18px 12px; }
         }
     </style>
 </head>
@@ -644,6 +831,7 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
         <?php if ($isAuthenticated): ?>
             <form method="post" action="logout.php">
                 <input type="hidden" name="csrf_token" value="<?php echo h($_SESSION['csrf_token']); ?>">
+                <span class="admin-name">Admin: <?php echo h($loggedInName); ?></span>
                 <button class="secondary" type="submit">Logout</button>
             </form>
         <?php endif; ?>
@@ -658,9 +846,16 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
     <?php endif; ?>
 
     <?php if ($ready): ?>
+        <nav class="quick-nav" aria-label="Dashboard sections">
+            <a href="#fee-overview">Fee overview</a>
+            <a href="#fee-payment">Record payment</a>
+            <a href="#payment-history">Payment history</a>
+            <a href="#manage">Add class / student</a>
+        </nav>
         <form class="toolbar" method="get">
             <label>Class
                 <select name="class_id" onchange="this.form.submit()">
+                    <option value="0" <?php echo $selectedClassId === 0 ? 'selected' : ''; ?>>All classes</option>
                     <?php foreach ($classes as $class): ?>
                         <option value="<?php echo (int) $class['id']; ?>" <?php echo (int) $class['id'] === $selectedClassId ? 'selected' : ''; ?>><?php echo h($class['name']); ?></option>
                     <?php endforeach; ?>
@@ -674,15 +869,21 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
             <span class="subtext"><?php echo h($selectedClassName); ?></span>
         </form>
 
-        <section class="stats">
-            <div class="stat"><span>Students in <?php echo h($selectedClassName); ?></span><strong><?php echo isset($classFeeReports[$selectedClassId]) ? (int) $classFeeReports[$selectedClassId]['total'] : 0; ?></strong></div>
+        <section class="stats" id="fee-overview">
+            <div class="stat"><span>Students in <?php echo h($selectedClassName); ?></span><strong><?php
+                $selectedStudentCount = 0;
+                foreach ($classFeeReports as $classFeeReport) {
+                    $selectedStudentCount += (int) $classFeeReport['total'];
+                }
+                echo $selectedStudentCount;
+            ?></strong></div>
             <div class="stat gold"><span>Fee not received · <?php echo h($selectedMonth); ?></span><strong><?php echo count($unpaidStudents); ?></strong></div>
             <div class="stat green"><span>Fee received this month</span><strong>Rs <?php echo number_format($paidTotal, 2); ?></strong></div>
             <div class="stat red"><span>Fee outstanding</span><strong>Rs <?php echo number_format($unpaidTotal, 2); ?></strong></div>
         </section>
 
-        <section class="panel">
-            <h2>Fee settings</h2>
+        <details class="panel">
+            <summary><strong>Fee settings</strong></summary>
             <form method="post" class="form-grid">
                 <input type="hidden" name="csrf_token" value="<?php echo h($_SESSION['csrf_token']); ?>">
                 <input type="hidden" name="action" value="save_fee_settings">
@@ -694,9 +895,9 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
                 </label>
                 <div class="wide"><button type="submit">Save fee settings</button></div>
             </form>
-        </section>
+        </details>
 
-        <section class="panel">
+        <section class="panel" id="payment-history">
             <div class="header-row">
                 <h2>Payment history</h2>
                 <a class="whatsapp-link" href="index.php?class_id=<?php echo $selectedClassId; ?>&amp;month=<?php echo h($selectedMonth); ?>&amp;export=fee_csv">Export CSV</a>
@@ -715,6 +916,26 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
                                 <td><?php echo h($payment['note'] !== '' ? $payment['note'] : '-'); ?></td>
                                 <td>
                                     <a class="whatsapp-link" href="receipt.php?id=<?php echo (int) $payment['id']; ?>" target="_blank">Receipt</a>
+                                    <details class="edit-payment">
+                                        <summary>Edit payment</summary>
+                                        <form class="edit-payment-form" method="post" onsubmit="return confirm('Update this payment?');">
+                                        <input type="hidden" name="csrf_token" value="<?php echo h($_SESSION['csrf_token']); ?>">
+                                        <input type="hidden" name="action" value="edit_fee_payment">
+                                        <input type="hidden" name="transaction_id" value="<?php echo (int) $payment['id']; ?>">
+                                        <input type="hidden" name="class_id" value="<?php echo $selectedClassId; ?>">
+                                        <input type="hidden" name="month" value="<?php echo h($selectedMonth); ?>">
+                                        <label>Amount
+                                            <input type="number" name="payment_amount" min="0.01" step="0.01" value="<?php echo h(number_format((float) $payment['amount'], 2, '.', '')); ?>" required>
+                                        </label>
+                                        <label>Date
+                                            <input type="date" name="paid_on" value="<?php echo h($payment['paid_on']); ?>" required>
+                                        </label>
+                                        <label>Note
+                                            <input type="text" name="note" maxlength="255" value="<?php echo h($payment['note']); ?>">
+                                        </label>
+                                        <button class="small" type="submit">Edit</button>
+                                        </form>
+                                    </details>
                                     <form class="inline-form" method="post" onsubmit="return confirm('Undo this payment?');">
                                         <input type="hidden" name="csrf_token" value="<?php echo h($_SESSION['csrf_token']); ?>">
                                         <input type="hidden" name="action" value="undo_fee_payment">
@@ -819,9 +1040,32 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
         </section>
 
         <div class="grid">
-            <div>
+            <div id="fee-payment">
                 <section class="panel">
-                    <h2>Fee not received · <?php echo h($selectedMonth); ?></h2>
+                    <h2>Fee received · <?php echo h($selectedMonth); ?> · <?php echo h($selectedClassName); ?></h2>
+                    <?php if ($paidStudents): ?>
+                        <div class="table-wrap">
+                            <table>
+                                <thead><tr><th>Class</th><th>Roll no.</th><th>Student</th><th>Fee paid</th></tr></thead>
+                                <tbody>
+                                <?php foreach ($paidStudents as $student): ?>
+                                    <tr>
+                                        <td><?php echo h($student['class_name']); ?></td>
+                                        <td><?php echo h($student['roll_number']); ?></td>
+                                        <td><?php echo h($student['name']); ?></td>
+                                        <td>Rs <?php echo number_format((float) $student['paid_amount'], 2); ?></td>
+                                    </tr>
+                                <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                        </div>
+                    <?php else: ?>
+                        <div class="empty">No fees have been fully received for this class/month.</div>
+                    <?php endif; ?>
+                </section>
+
+                <section class="panel">
+                    <h2>Fee not received · <?php echo h($selectedMonth); ?> · <?php echo h($selectedClassName); ?></h2>
                     <p class="subtext">Click WhatsApp Alert to open a prepared message. Review and send it manually. Enter the number with its country code.</p>
                     <?php if ($unpaidStudents): ?>
                         <div class="table-wrap">
@@ -892,7 +1136,7 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
                 </section>
             </div>
 
-            <aside>
+            <aside id="manage">
                 <section class="panel">
                     <h2>Add class</h2>
                     <form method="post">
@@ -933,5 +1177,19 @@ if (isset($_GET['export']) && $_GET['export'] === 'fee_csv' && $ready && $isAuth
         </div>
     <?php endif; ?>
 </main>
+<?php if ($welcomeName !== ''): ?>
+<script>
+    window.addEventListener('load', function () {
+        if (!('speechSynthesis' in window) || !('SpeechSynthesisUtterance' in window)) {
+            return;
+        }
+        var welcome = new SpeechSynthesisUtterance(
+            'Welcome ' + <?php echo json_encode($welcomeName, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT); ?> + ', to The Best Vision School.'
+        );
+        welcome.lang = 'en-US';
+        window.speechSynthesis.speak(welcome);
+    });
+</script>
+<?php endif; ?>
 </body>
 </html>
