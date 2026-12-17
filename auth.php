@@ -40,6 +40,20 @@ try {
     $authSetupError = 'Database setup failed. Check that the database exists and the account has permission to create tables.';
 }
 
+if ($authSetupError === '' && !empty($_SESSION['user_id'])) {
+    try {
+        $statement = $conn->prepare('SELECT id FROM users WHERE id = ?');
+        $statement->bind_param('i', $_SESSION['user_id']);
+        $statement->execute();
+        if (!$statement->get_result()->fetch_assoc()) {
+            unset($_SESSION['user_id'], $_SESSION['user_name'], $_SESSION['user_email'], $_SESSION['welcome_name']);
+            session_regenerate_id(true);
+        }
+    } catch (mysqli_sql_exception $exception) {
+        $authSetupError = 'Could not verify the admin account. Please check the database setup.';
+    }
+}
+
 if (empty($_SESSION['csrf_token'])) {
     $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 }
